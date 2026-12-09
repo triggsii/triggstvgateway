@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta id="viewportMeta" name="viewport" content="width=device-width, initial-scale=1" />
-  <title>TRIGGS TV V3.1 — Web Edition | Created by: TriggsTech</title>
+  <title>TRIGGS TV V4.1 — Android Parity Preview | Created by: TriggsTech</title>
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
   <style>
     :root {
@@ -253,6 +253,8 @@
     @media (max-width: 760px) {
       .tile-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
+    button.tv-tile { color: #fff; font-size: 16px; font-weight: 800; align-items: center; justify-content: center; text-align: center; }
+    button.tv-tile:hover, button.tv-tile:focus { color: #fff; }
     .tv-tile {
       padding: 16px;
       border-radius: 16px;
@@ -403,7 +405,7 @@
   <div class="app-shell">
     <header class="topbar">
       <div class="brand-cluster">
-        <span class="brand-pill">TRIGGS TV V3.1</span>
+        <span class="brand-pill">TRIGGS TV V4.1</span>
         <span class="brand-meta">Created by: TriggsTech &bull; Web Edition</span>
       </div>
 
@@ -419,7 +421,7 @@
 
       <div class="status-cluster">
         <button type="button" class="nav-chip" id="viewModeBtn" onclick="toggleViewportMode()">Desktop View</button>
-        <span class="status-pill" id="netPill">WEB V3.1</span>
+        <span class="status-pill" id="netPill">WEB V4.1</span>
         <span class="clock-txt" id="liveClock">--:--</span>
       </div>
     </header>
@@ -508,7 +510,8 @@
     setInterval(updateClock, 15000);
 
     function destroyPlayers() {
-      playbackGeneration++; if(tsPlayer){tsPlayer.destroy();tsPlayer=null;} if(gatewaySession){gatewayCall("/stop",{id:gatewaySession}).catch(()=>{});gatewaySession=null;}
+      playbackGeneration++; cleanupBrowser(); if(gatewayLocal)gatewayPost('stop').catch(()=>{});
+      document.querySelectorAll("video").forEach(v=>{v.onerror=null;v.onplaying=null;v.pause();v.removeAttribute("src");v.load();});
       if (hlsInstance) { try { hlsInstance.destroy(); } catch (e) {} hlsInstance = null; }
       multiHls.forEach(h => { try { h.destroy(); } catch (e) {} });
       multiHls = [];
@@ -605,7 +608,8 @@
           type: 'xtream',
           host: h,
           user: (rawObj.user || '').trim(),
-          pass: (rawObj.pass || '').trim()
+          pass: (rawObj.pass || ''),
+          output: rawObj.output === 'm3u8' ? 'm3u8' : 'ts'
         };
       }
       let mUrl = rawUrl;
@@ -619,12 +623,22 @@
     }
 
     async function fetchTextWithFallback(targetUrl) {
-      const res = localGateway ? await gatewayCall("/catalog",{url:targetUrl}) : await fetch(targetUrl, {signal: AbortSignal.timeout(60000)});
-      if (!res.ok) throw new Error(`Provider HTTP ${res.status}`);
-      return await res.text();
+      if(gatewayLocal){const r=await fetch('/gateway/catalog',{method:'POST',headers:{'Content-Type':'application/json','X-Gateway-Key':gatewayKey},body:JSON.stringify({url:targetUrl})});if(!r.ok)throw Error('Local catalog HTTP '+r.status);return r.text();}
+      if(location.protocol !== 'file:') {
+        let key=sessionStorage.getItem('triggsRelayKey');
+        if(!key){key=prompt('Enter your configured TRIGGS TV relay access key'); if(!key) throw new Error('Relay access key required'); sessionStorage.setItem('triggsRelayKey',key);}
+        const res=await fetch('/.netlify/functions/catalog',{method:'POST',headers:{'Content-Type':'application/json','X-Relay-Key':key},body:JSON.stringify({url:targetUrl}),signal:AbortSignal.timeout(60000)});
+        if(res.status===401)sessionStorage.removeItem('triggsRelayKey');
+        if(!res.ok)throw new Error('Relay HTTP '+res.status+': '+(await res.text()).slice(0,150));
+        return res.text();
+      }
+      const res=await fetch(targetUrl,{signal:AbortSignal.timeout(60000)});
+      if(!res.ok)throw new Error('Provider HTTP '+res.status);return res.text();
     }
 
+    let catalogBusy=false;
     async function connectProvider(rawObj) {
+      if(catalogBusy){showToast('Catalog loading already in progress');return;} 
       let prov;
       try {
         prov = normalizeProviderInput(rawObj);
@@ -633,7 +647,7 @@
         return;
       }
 
-      showToast(`Connecting to ${prov.name}...`);
+      catalogBusy=true; destroyPlayers(); showToast(`Connecting to ${prov.name}...`);
       try {
         let loaded = [];
         if (prov.type === 'm3u') {
@@ -643,21 +657,22 @@
         } else {
           if (!prov.host || !prov.user || !prov.pass) throw new Error('Enter Server URL, Username, and Password.');
           const baseApi = `${prov.host}/player_api.php?username=${encodeURIComponent(prov.user)}&password=${encodeURIComponent(prov.pass)}`;
-          const [liveCatsRaw, liveStreamsRaw, vodStreamsRaw, seriesRaw, vodCatsRaw, seriesCatsRaw] = await Promise.all([
-            fetchTextWithFallback(`${baseApi}&action=get_live_categories`).catch(() => '[]'),
-            fetchTextWithFallback(`${baseApi}&action=get_live_streams`),
-            fetchTextWithFallback(`${baseApi}&action=get_vod_streams`).catch(() => '[]'),
-            fetchTextWithFallback(`${baseApi}&action=get_series`).catch(() => '[]'),
- fetchTextWithFallback(`${baseApi}&action=get_vod_categories`).catch(() => '[]'),
- fetchTextWithFallback(`${baseApi}&action=get_series_categories`).catch(() => '[]')
-          ]);
+          const warnings=[];
+          async function rows(action, category){const raw=await fetchTextWithFallback(baseApi+'&action='+action+(category?'&category_id='+encodeURIComponent(category):''));const data=JSON.parse(raw);if(!Array.isArray(data))throw Error('Invalid catalog response');return data;}
+          async function safe(action){try{return await rows(action);}catch{warnings.push(action);return [];}}
+          async function streams(action,cats){try{return await rows(action);}catch{const result=[];let failed=0;for(const c of cats){try{const part=await rows(action,String(c.category_id));for(const item of part)result.push(item);}catch{failed++;}}if(failed||!cats.length)warnings.push(action+' incomplete');return result;}}
+          const liveCats=await safe('get_live_categories'), liveStreams=await streams('get_live_streams',liveCats);
+          const vodCats=await safe('get_vod_categories'), vodStreams=await streams('get_vod_streams',vodCats);
+          const seriesCats=await safe('get_series_categories'), series=await streams('get_series',seriesCats);
+          const [liveCatsRaw,liveStreamsRaw,vodStreamsRaw,seriesRaw,vodCatsRaw,seriesCatsRaw]=[liveCats,liveStreams,vodStreams,series,vodCats,seriesCats].map(x=>JSON.stringify(x));
+          if(warnings.length)throw Error('Incomplete catalog: '+warnings.join(', ')+'; previous catalog retained.');
           const catMap = {}; const vodMap = Object.fromEntries(JSON.parse(vodCatsRaw).map(c=>[c.category_id,c.category_name])); const seriesMap = Object.fromEntries(JSON.parse(seriesCatsRaw).map(c=>[c.category_id,c.category_name]));
           JSON.parse(liveCatsRaw || '[]').forEach(c => { catMap[String(c.category_id)] = c.category_name; });
 
           JSON.parse(liveStreamsRaw || '[]').forEach(s => {
             const sid = String(s.stream_id || '');
             if (!sid) return;
-            const url = `${prov.host}/live/${encodeURIComponent(prov.user)}/${encodeURIComponent(prov.pass)}/${sid}.m3u8`;
+            const url = `${prov.host}/live/${encodeURIComponent(prov.user)}/${encodeURIComponent(prov.pass)}/${sid}.ts`;
             loaded.push({
               id: url,
               name: s.name || `Channel ${sid}`,
@@ -671,7 +686,7 @@
           JSON.parse(vodStreamsRaw || '[]').forEach(v => {
             const sid = String(v.stream_id || '');
             if (!sid) return;
-            const ext = v.container_extension || 'mp4';
+            const ext = /^[a-z0-9]{1,8}$/i.test(v.container_extension || '') ? v.container_extension : 'mp4';
             const url = `${prov.host}/movie/${encodeURIComponent(prov.user)}/${encodeURIComponent(prov.pass)}/${sid}.${ext}`;
             loaded.push({
               id: url,
@@ -709,7 +724,7 @@
         openSection('Live TV');
       } catch (err) {
         showToast(`Connection failed: provider may require HTTPS or browser CORS permission. ${err.message}`);
-      }
+      } finally {catalogBusy=false;}
     }
 
     function renderQuickProviderEntryCard() {
@@ -723,14 +738,14 @@
                 <label class="fld">Provider Name<input type="text" id="homeXtName" placeholder="e.g. Triggs TV" /></label>
                 <label class="fld">Server URL<input type="text" id="homeXtHost" placeholder="http://domain:8080" /></label>
                 <label class="fld">Username<input type="text" id="homeXtUser" placeholder="Username" /></label>
-                <label class="fld">Password<input type="password" id="homeXtPass" placeholder="Password" /></label>
+                <label class="fld">Password<input type="password" id="homeXtPass" placeholder="Password" /></label><label class="fld">Live TV output<select id="homeXtOutput"><option value="ts">MPEG-TS (Android default)</option><option value="m3u8">HLS / M3U8</option></select></label>
               </div>
               <button type="button" class="nav-chip active" onclick="connectProvider({
                 name: document.getElementById('homeXtName').value,
                 type: 'xtream',
                 host: document.getElementById('homeXtHost').value,
                 user: document.getElementById('homeXtUser').value,
-                pass: document.getElementById('homeXtPass').value
+                pass: document.getElementById('homeXtPass').value, output: document.getElementById('homeXtOutput').value
               })">Connect Xtream</button>
             </div>
             <div>
@@ -777,7 +792,7 @@
                 : 'Enter an Xtream Codes login, M3U / M3U8 URL, or local playlist file below to load channels.'}
             </p>
           </div>
-          <div class="hero-actions">
+          <div class="hero-actions">${gatewayLocal?'<button class="nav-chip" onclick="shutdownGateway()">Exit Gateway</button>':''}
             <button type="button" class="nav-chip active" onclick="${channels.length ? "openSection('Live TV')" : "setView('providers')"}">
               ${channels.length ? '&#9654; Watch Live TV' : '+ Manage Providers'}
             </button>
@@ -842,6 +857,8 @@
     }
     function refreshProvider(){const p=state.providers.find(p=>p.id===state.activeProviderId);if(p)connectProvider(p);else setView('providers');}
 
+    function selectedStream(ch){const p=state.providers.find(p=>p.id===state.activeProviderId);if(p?.type==='xtream'&&ch.kind==='Live TV'&&ch.url.startsWith(p.host+'/live/'))return ch.url.replace(/\.(ts|m3u8)$/i,p.output==='m3u8'?'.m3u8':'.ts');return ch.url;}
+    function changeOutput(value){const p=state.providers.find(p=>p.id===state.activeProviderId);if(p?.type==='xtream'){p.output=value;saveState();retryVideo();}}
     function renderProviders() {
       return `
         ${renderQuickProviderEntryCard()}
@@ -901,32 +918,32 @@
       setView('player');
     }
 
-    let gatewaySession=null, playbackGeneration=0, tsPlayer=null;
-    const localGateway=location.origin==='http://127.0.0.1:8765';
-    async function gatewayCall(path,data){
-      if(!localGateway) throw Error('Start the local gateway and open its address.');
-      const h=await fetch('/health').then(r=>r.json());
-      const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Triggs-Token':h.token},body:JSON.stringify(data)});
-      if(!r.ok) throw Error('Gateway request failed'); return r;
+    let playbackGeneration=0, tsPlayer=null, browserAbort=null, wasm=null, objectVideo=null, playbackTimer=null;
+    const gatewayKey='__LOCAL_GATEWAY_TOKEN__';
+    const gatewayLocal=location.origin==='http://127.0.0.1:8765'&&!gatewayKey.startsWith('__');
+    let gatewayQueue=Promise.resolve();
+    function gatewayPost(path,body={}){const task=()=>fetch('/gateway/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Gateway-Key':gatewayKey},body:JSON.stringify(body)}).then(async r=>{const d=await r.json();if(!r.ok)throw Error(d.error||'Gateway error');return d;});const result=gatewayQueue.then(task,task);gatewayQueue=result.catch(()=>{});return result;}
+    let engineChoice=gatewayLocal?'gateway':'auto';
+    async function gatewayPlay(v,url,valid,status){try{status('Starting local media conversion…');const d=await gatewayPost('start',{url,live:activeChannel?.kind==='Live TV'});if(!valid())return;for(let i=0;i<60;i++){await new Promise(r=>setTimeout(r,1000));if(!valid())return;const st=await fetch('/gateway/status').then(r=>r.json());if(st.state==='failed')throw Error('FFmpeg could not open or convert this stream');if(st.state==='ready'){if(!window.Hls||!Hls.isSupported())throw Error('HLS browser engine unavailable');const h=new Hls({liveSyncDurationCount:3});hlsInstance=h;h.attachMedia(v);h.loadSource(d.playlist);h.on(Hls.Events.MANIFEST_PARSED,()=>v.play().catch(()=>status('Press Play to begin')));h.on(Hls.Events.ERROR,(_,e)=>{if(e.fatal&&valid())status('Gateway HLS error: '+e.details);});v.onplaying=()=>status('Playing via local gateway');return;}}throw Error('Gateway startup timed out');}catch(e){if(valid())status('Gateway: '+e.message);}}
+    function shutdownGateway(){destroyPlayers();gatewayPost('shutdown').then(()=>showToast('Gateway stopped. Close this tab.')).catch(()=>{});}
+    
+    function cleanupBrowser(){clearTimeout(playbackTimer);if(browserAbort)browserAbort.abort();browserAbort=null;if(tsPlayer){try{tsPlayer.destroy()}catch{}tsPlayer=null;}if(wasm){try{wasm.terminate()}catch{}wasm=null;}if(objectVideo){URL.revokeObjectURL(objectVideo);objectVideo=null;}}
+    function attachVideoStream(v,url){
+      const gen=++playbackGeneration; const valid=()=>gen===playbackGeneration&&v.isConnected;
+      const status=m=>{if(valid())document.getElementById('playStatus').textContent=m;};
+      let parsed;try{parsed=new URL(url);if(!['http:','https:'].includes(parsed.protocol))throw Error();}catch{status('Invalid HTTP/HTTPS stream URL');return;}
+      if(engineChoice==='gateway'){if(!gatewayLocal){status('Launch the Windows Media Gateway to use this mode.');return;}gatewayPlay(v,url,valid,status);return;}
+      const mixed=location.protocol==='https:'&&parsed.protocol==='http:';
+      const ext=parsed.pathname.split('.').pop().toLowerCase();
+      const modes=engineChoice==='auto'?(ext==='m3u8'?['hls','native']:ext==='ts'?['ts','native']:['native']):[engineChoice];
+      let i=0, attempt=0;
+      function next(reason){if(!valid())return;clearTimeout(playbackTimer);attempt++;v.onerror=null;v.onplaying=null;if(hlsInstance){hlsInstance.destroy();hlsInstance=null;}if(tsPlayer){tsPlayer.destroy();tsPlayer=null;}v.pause();v.removeAttribute('src');v.load();if(i>=modes.length){status(reason+' | '+(mixed?'HTTP source on HTTPS page: mixed content may be blocked. ':'')+'Try connection test, bounded conversion, or VLC.');return;}const mode=modes[i++], token=attempt;const fail=m=>{if(valid()&&token===attempt)next(m);};status('Trying '+mode+'…');v.onerror=()=>fail('Media error '+(v.error?.code||'unknown'));v.onplaying=()=>{clearTimeout(playbackTimer);status('Playing via '+mode);};playbackTimer=setTimeout(()=>{if(v.readyState<2)fail('Startup timed out');},20000);
+      try{if(mode==='hls'&&window.Hls&&Hls.isSupported()){const h=new Hls();hlsInstance=h;h.attachMedia(v);h.loadSource(url);h.on(Hls.Events.MANIFEST_PARSED,()=>v.play().catch(()=>{}));h.on(Hls.Events.ERROR,(_,d)=>{if(d.fatal)fail('HLS: '+d.type+' / '+d.details);});}else if(mode==='ts'){if(!window.mpegts||!mpegts.isSupported())return fail('MPEGTS engine unavailable');const t=mpegts.createPlayer({type:'mpegts',isLive:activeChannel?.kind==='Live TV',url});tsPlayer=t;t.attachMediaElement(v);t.on(mpegts.Events.ERROR,(type,detail)=>fail('MPEGTS: '+type+' / '+detail));t.load();t.play().catch(()=>{});}else{v.src=url;v.play().catch(()=>{});}}catch{fail('Engine initialization failed');}}
+      next('No compatible engine');
     }
-    function attachVideoStream(v,url,force=false){
-      const gen=++playbackGeneration; let fallback=false, timer;
-      const valid=()=>gen===playbackGeneration&&v.isConnected;
-      const status=m=>{if(valid()){const el=document.getElementById('playStatus');if(el)el.textContent=m;}};
-      const hlsPlay=u=>{if(window.Hls&&Hls.isSupported()){const h=new Hls();hlsInstance=h;h.loadSource(u);h.attachMedia(v);h.on(Hls.Events.MANIFEST_PARSED,()=>v.play().catch(()=>{}));h.on(Hls.Events.ERROR,(_,d)=>{if(d.fatal)fail();});}else{v.src=u;v.play().catch(()=>{});}};
-      async function fail(){if(!valid())return;if(fallback){status('Gateway playback failed. Try VLC or check provider connection.');return;}fallback=true;clearTimeout(timer);if(!localGateway){status('Browser playback failed. Launch the local gateway for conversion, or use VLC.');return;}
-        if(hlsInstance){hlsInstance.destroy();hlsInstance=null;}if(tsPlayer){tsPlayer.destroy();tsPlayer=null;}v.onerror=null;v.pause();v.removeAttribute('src');v.load();status('Gateway converting to H.264/AAC…');
-        try{const j=await gatewayCall('/start',{url,live:activeChannel?.kind==='Live TV'}).then(r=>r.json());if(!valid()){gatewayCall('/stop',{id:j.id}).catch(()=>{});return;}gatewaySession=j.id;
-          for(let i=0;i<90&&valid();i++){const st=await gatewayCall('/status',{id:j.id}).then(r=>r.json());if(st.ready){v.onerror=fail;hlsPlay(j.url);return;}if(st.ended)break;await new Promise(r=>setTimeout(r,1000));}if(valid())status('Gateway could not produce video. Check source or try VLC.');
-        }catch(e){status('Gateway unavailable or conversion failed.');}}
-      v.onplaying=()=>{clearTimeout(timer);status(fallback?'Playing via FFmpeg gateway':'Playing via browser');};v.onerror=fail;
-      if(force||/\.mkv(?:\?|$)/i.test(url)&&localGateway){fail();return;}
-      timer=setTimeout(()=>{if(valid()&&v.readyState<2)fail();},15000);
-      if(/\.m3u8(?:\?|$)/i.test(url))hlsPlay(url);
-      else if(/\.ts(?:\?|$)/i.test(url)&&window.mpegts&&mpegts.isSupported()){try{tsPlayer=mpegts.createPlayer({type:'mpegts',isLive:activeChannel?.kind==='Live TV',url});tsPlayer.attachMediaElement(v);tsPlayer.on(mpegts.Events.ERROR,fail);tsPlayer.load();tsPlayer.play().catch(()=>{});}catch(e){fail();}}
-      else{v.src=url;v.play().catch(()=>{});}
-    }
-    function forceGateway(){destroyPlayers();const v=document.getElementById('mainVideoPlayer');if(v&&activeChannel)attachVideoStream(v,activeChannel.url,true);}
+    function changeEngine(mode){engineChoice=mode;retryVideo();}
+    async function connectionTest(){destroyPlayers();const el=document.getElementById('playStatus');if(!activeChannel?.url)return;const u=new URL(selectedStream(activeChannel));if(location.protocol==='https:'&&u.protocol==='http:'){el.textContent='HTTP stream on HTTPS page: mixed content restriction. A secure provider URL or remote relay is needed.';return;}try{const r=await fetch(u,{headers:{Range:'bytes=0-1023'},signal:AbortSignal.timeout(12000)});await r.body?.cancel();el.textContent='HTTP '+r.status+' | MIME: '+(r.headers.get('content-type')||'unknown')+' | '+(r.ok?'Browser can fetch source; codec may be incompatible.':'Provider rejected request.');}catch{el.textContent='Browser fetch failed: possible CORS, network, TLS or provider restriction. VLC is not subject to browser CORS.';}}
+    async function convertSample(file){const v=document.getElementById('mainVideoPlayer');if(!v)return;destroyPlayers();const gen=playbackGeneration;const valid=()=>gen===playbackGeneration&&v.isConnected;const status=m=>{if(valid())document.getElementById('playStatus').textContent=m;};v.onerror=null;v.onplaying=null;v.pause();v.removeAttribute('src');v.load();const cap=32*1024*1024;try{status('Loading sample (32 MiB maximum)…');let bytes;if(file){if(file.size>cap)throw Error('Choose a file smaller than 32 MiB.');bytes=new Uint8Array(await file.arrayBuffer());}else{if(activeChannel?.kind==='Live TV')throw Error('Sample conversion is for movie files, not live streams.');browserAbort=new AbortController();const r=await fetch(activeChannel.url,{headers:{Range:'bytes=0-33554431'},signal:browserAbort.signal});if(!r.ok)throw Error('Provider HTTP '+r.status);const reader=r.body.getReader();let chunks=[],n=0;try{while(n<cap){const {done,value}=await reader.read();if(done)break;const part=value.subarray(0,cap-n);chunks.push(part);n+=part.length;}}finally{await reader.cancel().catch(()=>{});}bytes=new Uint8Array(n);let off=0;for(const c of chunks){bytes.set(c,off);off+=c.length;}}if(!valid())return;status('Downloading browser FFmpeg engine…');const {FFmpeg}=await import('https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js');if(!valid())return;const f=new FFmpeg();wasm=f;const base='https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm';const blob=async(u,t)=>{const r=await fetch(u);if(!r.ok)throw Error('Engine download failed');return URL.createObjectURL(new Blob([await r.arrayBuffer()],{type:t}));};const coreURL=await blob(base+'/ffmpeg-core.js','text/javascript'),wasmURL=await blob(base+'/ffmpeg-core.wasm','application/wasm');try{await f.load({coreURL,wasmURL,classWorkerURL: new URL('./ffmpeg-worker.js',location.href).href});}finally{URL.revokeObjectURL(coreURL);URL.revokeObjectURL(wasmURL);}if(!valid())return;status('Converting up to 20 seconds to H.264/AAC…');await f.writeFile('input',bytes);const rc=await f.exec(['-i','input','-t','20','-map','0:v:0','-map','0:a:0?','-vf','scale=min(854\,iw):-2','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart','output.mp4'],90000);if(rc!==0)throw Error('Sample conversion failed (source may require complete file).');const out=await f.readFile('output.mp4');if(!valid())return;objectVideo=URL.createObjectURL(new Blob([out],{type:'video/mp4'}));v.src=objectVideo;v.play().catch(()=>{});status('Converted sample ready — maximum 20 seconds, not full movie playback.');}catch(e){status('Sample failed: '+(e instanceof TypeError?'Browser fetch or engine loading blocked.':String(e.message).replace(/https?:\/\/\S+/g,'[private URL]')));}finally{if(valid()&&wasm){wasm.terminate();wasm=null;}}}
     function renderCatalog() {
       let pool = channels;
       if (activeSection === 'Favorites') pool = channels.filter(c => state.favorites.includes(c.id));
@@ -1006,12 +1023,13 @@
           <div class="player-shell">
             <video id="mainVideoPlayer" controls playsinline autoplay></video>
           </div>
-          <div style="font-size:12px;color:var(--muted);word-break:break-all;"><span id="playStatus">Connecting…</span> <button class="nav-chip" onclick="forceGateway()">Use FFmpeg Gateway</button> <button class="nav-chip" onclick="retryVideo()">Retry</button> <button class="nav-chip" onclick="externalPlaylist()">Open with external player (M3U)</button> <button class="nav-chip" onclick="copyStream()">Copy private stream link</button></div>
+          <div style="font-size:12px;color:var(--muted);word-break:break-all;"><span id="playStatus">Connecting…</span> <span>${gatewayLocal?'Local gateway connected':'Standalone mode — gateway not running'}</span> <button class="nav-chip" onclick="destroyPlayers();document.getElementById('playStatus').textContent='Stopped'">Stop playback</button> ${activeChannel.kind==='Live TV'&&state.providers.find(p=>p.id===state.activeProviderId)?.type==='xtream'?`<label>Live format <select onchange="changeOutput(this.value)"><option value="ts">TS</option><option value="m3u8" ${state.providers.find(p=>p.id===state.activeProviderId)?.output==='m3u8'?'selected':''}>HLS</option></select></label>`:''} <select aria-label="Playback engine" onchange="changeEngine(this.value)">${[['gateway','Native Gateway'],['auto','Automatic (direct web)'],['native','Native HTML5'],['hls','HLS.js'],['ts','MPEGTS.js']].map(([k,n])=>`<option value="${k}" ${engineChoice===k?'selected':''}>${n}</option>`).join('')}</select> <button class="nav-chip" onclick="connectionTest()">Test stream connection</button> <button class="nav-chip" onclick="convertSample()">Convert 20-second sample</button> <label class="nav-chip">Test local video <input type="file" accept="video/*,.mkv,.ts" onchange="if(this.files[0])convertSample(this.files[0])"></label> <button class="nav-chip" onclick="retryVideo()">Retry</button> <button class="nav-chip" onclick="externalPlaylist()">Open with external player (M3U)</button> <button class="nav-chip" onclick="copyStream()">Copy private stream link</button></div>
         </div>
       `;
     }
 
-    function renderMultiscreen() {
+    function renderMultiscreen() { return '<div class="panel">Multiscreen disabled in this single-connection preview. <button class="nav-chip" onclick="setView(\'home\')">Home</button></div>'; }
+    function legacyMultiscreen() {
       const livePool = channels.filter(c => c.kind === 'Live TV' && c.url).slice(0, 150);
       return `
         <div class="panel">
@@ -1092,9 +1110,10 @@
         main.innerHTML = renderCatalog();
         filterCatalogList();
       } else if (currentView === 'player') {
+        destroyPlayers();
         main.innerHTML = renderPlayer();
         const vid = document.getElementById('mainVideoPlayer');
-        if (vid && activeChannel) attachVideoStream(vid, activeChannel.url);
+        if (vid && activeChannel) attachVideoStream(vid, selectedStream(activeChannel));
       } else if (currentView === 'multiscreen') {
         main.innerHTML = renderMultiscreen();
       } else if (currentView === 'settings') {
@@ -1106,11 +1125,12 @@
     async function cacheCatalog(){try{const db=await dbOpen();const tx=db.transaction('catalog','readwrite');tx.objectStore('catalog').put({items:channels,provider:state.activeProviderId},'active');tx.oncomplete=()=>db.close();tx.onerror=()=>{db.close();showToast('Catalog cache could not be saved');};}catch(e){showToast('Catalog cache unavailable');}}
     async function restoreCatalog(){try{const db=await dbOpen();const r=db.transaction('catalog').objectStore('catalog').get('active');r.onsuccess=()=>{if(r.result?.provider===state.activeProviderId && !channels.length){channels=r.result.items;render();}db.close();};}catch(e){}}
     function retryVideo(){destroyPlayers();render();}
-    function externalPlaylist(){if(!activeChannel?.url)return;const blob=new Blob(['#EXTM3U\n#EXTINF:-1,'+activeChannel.name.replace(/[\r\n]/g,' ')+'\n'+activeChannel.url+'\n'],{type:'audio/x-mpegurl'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='TRIGGS-TV-stream.m3u';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000);showToast('Open the downloaded M3U in VLC or another trusted player. It contains private credentials.');}
-    async function copyStream(){if(confirm('Copy private stream URL containing credentials?'))try{await navigator.clipboard.writeText(activeChannel.url);showToast('Private link copied');}catch(e){showToast('Clipboard unavailable; use external playlist instead.');}}
+    function externalPlaylist(){if(!activeChannel?.url)return;const blob=new Blob(['#EXTM3U\n#EXTINF:-1,'+activeChannel.name.replace(/[\r\n]/g,' ')+'\n'+selectedStream(activeChannel)+'\n'],{type:'audio/x-mpegurl'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='TRIGGS-TV-stream.m3u';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000);showToast('Open the downloaded M3U in VLC or another trusted player. It contains private credentials.');}
+    async function copyStream(){if(confirm('Copy private stream URL containing credentials?'))try{await navigator.clipboard.writeText(selectedStream(activeChannel));showToast('Private link copied');}catch(e){showToast('Clipboard unavailable; use external playlist instead.');}}
     async function openEpisodes(ch){const p=state.providers.find(p=>p.id===state.activeProviderId);if(!p)return;showToast('Loading episodes…');try{const api=p.host+'/player_api.php?username='+encodeURIComponent(p.user)+'&password='+encodeURIComponent(p.pass)+'&action=get_series_info&series_id='+encodeURIComponent(ch.seriesId);const data=JSON.parse(await fetchTextWithFallback(api));const eps=Object.entries(data.episodes||{}).sort((a,b)=>Number(a[0])-Number(b[0])).flatMap(([season,items])=>items.map(e=>({id:'episode_'+e.id,name:'S'+season+' E'+e.episode_num+' • '+(e.title||ch.name),kind:'Series',group:ch.name,url:p.host+'/series/'+encodeURIComponent(p.user)+'/'+encodeURIComponent(p.pass)+'/'+encodeURIComponent(e.id)+'.'+(e.container_extension||'mp4')})));setView('home');document.getElementById('mainContent').innerHTML='<div class="panel"><h2>'+esc(ch.name)+'</h2><button class="nav-chip" onclick="openSection(\'Series\')">Back to Series</button><div id="episodes"></div></div>';for(const e of eps){const b=document.createElement('button');b.className='nav-chip';b.textContent=e.name;b.onclick=()=>playChannel(e);document.getElementById('episodes').append(b);}hideToast();if(!eps.length)showToast('No episodes returned');}catch(e){showToast('Episode request failed: check provider CORS and HTTPS.');}}
     document.addEventListener('keydown',e=>{if(e.key==='Enter' && document.activeElement?.matches('[tabindex="0"]'))document.activeElement.click();});
-    window.addEventListener('DOMContentLoaded',()=>{render();restoreCatalog();if(localGateway)showToast("Local media gateway connected. Automatic conversion available.");});
+    window.addEventListener('pagehide',()=>{if(gatewayLocal)fetch('/gateway/stop',{method:'POST',headers:{'Content-Type':'application/json','X-Gateway-Key':gatewayKey},body:'{}',keepalive:true}).catch(()=>{});});
+    window.addEventListener('DOMContentLoaded',()=>{render();restoreCatalog();});
   </script>
 </body>
 </html>
