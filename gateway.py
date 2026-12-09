@@ -46,7 +46,7 @@ class Handler(BaseHTTPRequestHandler):
   if path=='/gateway/status':
    with LOCK:
     if not SESSION:return self.j({'state':'idle','ffmpeg':bool(FF)})
-    p,d=SESSION; ready=(d/'index.m3u8').exists();return self.j({'state':'ready' if ready else 'failed' if p.poll() is not None else 'starting','ended':p.poll() is not None,'ffmpeg':bool(FF),'detail':diagnostic(d) if p.poll() is not None else ''})
+    p,d=SESSION; ready=(d/'index.m3u8').exists();return self.j({'state':'failed' if p.poll() not in (None,0) else 'ready' if ready else 'failed' if p.poll() is not None else 'starting','ended':p.poll() is not None,'ffmpeg':bool(FF),'detail':diagnostic(d) if p.poll() is not None else ''})
   if path.startswith('/media/'):
    with LOCK:
     if not SESSION:return self.j({},404)
@@ -74,9 +74,9 @@ class Handler(BaseHTTPRequestHandler):
     with LOCK:
      stop();d=BASE/secrets.token_hex(16);d.mkdir();live=bool(body.get('live'))
      width=body.get('width',1280);width=width if width in (854,1280,1920) else 1280
-     args=[str(FF),'-nostdin','-hide_banner','-loglevel','error','-rw_timeout','15000000','-user_agent','TRIGGS-TV/1.0','-protocol_whitelist','http,https,tcp,tls,crypto','-i',u,'-map','0:v:0','-map','0:a:0?','-vf',f'scale=trunc(min({width}\\,iw)/2)*2:-2','-c:v','libx264','-preset','veryfast' if live else 'ultrafast','-pix_fmt','yuv420p','-force_key_frames','expr:gte(t,n_forced*2)','-c:a','aac','-b:a','128k','-f','hls','-hls_time','2','-hls_list_size','8' if live else '0','-hls_flags','delete_segments+temp_file' if live else 'temp_file','-hls_segment_filename',str(d/'seg%06d.ts'),str(d/'index.m3u8')]
+     args=[str(FF),'-nostdin','-hide_banner','-loglevel','error','-rw_timeout','30000000','-user_agent','TRIGGS-TV/1.0','-protocol_whitelist','http,https,tcp,tls,crypto','-i',u,'-map','0:V:0','-map','0:a:0?','-vf',f'scale=trunc(min({width}\\,iw)/2)*2:-2','-c:v','libx264','-preset','veryfast' if live else 'ultrafast','-pix_fmt','yuv420p','-force_key_frames','expr:gte(t,n_forced*2)','-c:a','aac','-b:a','128k','-f','hls','-hls_time','2','-hls_list_size','8' if live else '0','-hls_flags','delete_segments+temp_file' if live else 'temp_file','-hls_segment_filename',str(d/'seg%06d.ts'),str(d/'index.m3u8')]
      # Pace input to avoid converting an entire movie ahead of playback.
-     if not live:args[args.index('-i'):args.index('-i')]=['-re']
+     if not live:args[args.index('-i'):args.index('-i')]=['-re','-probesize','20000000','-analyzeduration','15000000','-reconnect','1','-reconnect_on_network_error','1','-reconnect_delay_max','5']
      with (d/'ffmpeg.log').open('wb') as log:
       p=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=log,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
      globals()['SESSION']=(p,d)
@@ -91,7 +91,7 @@ if __name__=='__main__':
   server=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
  except OSError:
   print('Port 8765 is busy. Close the previous gateway.');input('Press Enter to exit.');sys.exit(1)
- print('TRIGGS TV Media Gateway running. Keep this window open. Ctrl+C stops it.');webbrowser.open(f'http://127.0.0.1:{PORT}/')
+ print('TRIGGS TV Media Gateway running. Keep this window open. Ctrl+C stops it.');None if os.environ.get('TRIGGS_HEADLESS')=='1' else webbrowser.open(f'http://127.0.0.1:{PORT}/')
  try:server.serve_forever()
  except KeyboardInterrupt:pass
  finally:stop();server.server_close();import shutil;shutil.rmtree(BASE,ignore_errors=True)
