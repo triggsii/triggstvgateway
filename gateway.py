@@ -1,4 +1,4 @@
-import os, sys, json, secrets, tempfile, subprocess, threading, time, webbrowser, atexit, urllib.request, urllib.parse, urllib.error
+import re, os, sys, json, secrets, tempfile, subprocess, threading, time, webbrowser, atexit, urllib.request, urllib.parse, urllib.error
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 ROOT=Path(getattr(sys,'_MEIPASS',Path(__file__).parent)); EXE=Path(sys.executable).parent if getattr(sys,'frozen',False) else ROOT
@@ -21,6 +21,13 @@ def stop():
    shutil.rmtree(d,ignore_errors=True)
 atexit.register(stop)
 
+def diagnostic(d):
+ try: raw=(d/'ffmpeg.log').read_bytes()[-16000:].decode('utf-8','replace').lower()
+ except OSError:return 'No FFmpeg diagnostic available'
+ for patterns,label in [(['401 unauthorized','403 forbidden','511'],'Provider rejected the media request'),(['404 not found','410 gone'],'Media not found'),(['timed out','timeout'],'Media connection timed out'),(['certificate','tls handshake'],'TLS connection failed'),(['unknown decoder','decoder not found'],'Decoder unavailable'),(['unknown encoder','encoder not found'],'Encoder unavailable'),(['cannot allocate memory','out of memory'],'Insufficient memory'),(['invalid data found'],'Invalid or unsupported input data'),(['error while opening encoder','error initializing output stream'],'Output encoder initialization failed'),(['connection refused','connection reset'],'Media connection failed'),(['could not resolve'],'DNS lookup failed')]:
+  if any(x in raw for x in patterns):return label
+ return 'FFmpeg exited before producing video; cause not classified'
+
 def urlcheck(u):
  p=urllib.parse.urlsplit(u)
  if p.scheme not in ('http','https') or not p.hostname or p.username or p.password:raise ValueError('Invalid stream URL')
@@ -39,7 +46,7 @@ class Handler(BaseHTTPRequestHandler):
   if path=='/gateway/status':
    with LOCK:
     if not SESSION:return self.j({'state':'idle','ffmpeg':bool(FF)})
-    p,d=SESSION; ready=(d/'index.m3u8').exists();return self.j({'state':'ready' if ready else 'failed' if p.poll() is not None else 'starting','ended':p.poll() is not None,'ffmpeg':bool(FF)})
+    p,d=SESSION; ready=(d/'index.m3u8').exists();return self.j({'state':'ready' if ready else 'failed' if p.poll() is not None else 'starting','ended':p.poll() is not None,'ffmpeg':bool(FF),'detail':diagnostic(d) if p.poll() is not None else ''})
   if path.startswith('/media/'):
    with LOCK:
     if not SESSION:return self.j({},404)
@@ -66,10 +73,13 @@ class Handler(BaseHTTPRequestHandler):
     if not FF:return self.j({'error':'FFmpeg missing'},503)
     with LOCK:
      stop();d=BASE/secrets.token_hex(16);d.mkdir();live=bool(body.get('live'))
-     args=[str(FF),'-nostdin','-hide_banner','-loglevel','error','-rw_timeout','15000000','-user_agent','TRIGGS-TV/1.0','-protocol_whitelist','http,https,tcp,tls,crypto','-i',u,'-map','0:v:0','-map','0:a:0?','-vf','scale=trunc(min(1280\\,iw)/2)*2:-2','-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-force_key_frames','expr:gte(t,n_forced*2)','-c:a','aac','-b:a','128k','-f','hls','-hls_time','2','-hls_list_size','8' if live else '0','-hls_flags','delete_segments+temp_file' if live else 'temp_file','-hls_segment_filename',str(d/'seg%06d.ts'),str(d/'index.m3u8')]
+     width=body.get('width',1280);width=width if width in (854,1280,1920) else 1280
+     args=[str(FF),'-nostdin','-hide_banner','-loglevel','error','-rw_timeout','15000000','-user_agent','TRIGGS-TV/1.0','-protocol_whitelist','http,https,tcp,tls,crypto','-i',u,'-map','0:v:0','-map','0:a:0?','-vf',f'scale=trunc(min({width}\\,iw)/2)*2:-2','-c:v','libx264','-preset','veryfast' if live else 'ultrafast','-pix_fmt','yuv420p','-force_key_frames','expr:gte(t,n_forced*2)','-c:a','aac','-b:a','128k','-f','hls','-hls_time','2','-hls_list_size','8' if live else '0','-hls_flags','delete_segments+temp_file' if live else 'temp_file','-hls_segment_filename',str(d/'seg%06d.ts'),str(d/'index.m3u8')]
      # Pace input to avoid converting an entire movie ahead of playback.
      if not live:args[args.index('-i'):args.index('-i')]=['-re']
-     p=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0));globals()['SESSION']=(p,d)
+     with (d/'ffmpeg.log').open('wb') as log:
+      p=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=log,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+     globals()['SESSION']=(p,d)
     return self.j({'playlist':'/media/'+d.name+'/index.m3u8'})
    if path=='/gateway/shutdown':
     self.j({'ok':True});threading.Thread(target=self.server.shutdown,daemon=True).start();return
