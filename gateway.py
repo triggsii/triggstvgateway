@@ -1,58 +1,87 @@
-import http.server, json, os, pathlib, secrets, shutil, subprocess, tempfile, threading, time, urllib.parse, urllib.request
-ROOT=pathlib.Path(__file__).resolve().parent
-WORK=pathlib.Path(tempfile.mkdtemp(prefix='triggs-'))
-TOKEN=secrets.token_urlsafe(32); jobs={}; lock=threading.Lock(); PORT=8765
-class Handler(http.server.BaseHTTPRequestHandler):
- def log_message(self,*args): pass
- def send(self,data,kind='application/json',code=200):
-  self.send_response(code); self.send_header('Content-Type',kind); self.send_header('Content-Length',str(len(data))); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.end_headers(); self.wfile.write(data)
- def obj(self,x,code=200): self.send(json.dumps(x).encode(),code=code)
+import os, sys, json, secrets, tempfile, subprocess, threading, time, webbrowser, atexit, urllib.request, urllib.parse, urllib.error
+from pathlib import Path
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+ROOT=Path(getattr(sys,'_MEIPASS',Path(__file__).parent)); EXE=Path(sys.executable).parent if getattr(sys,'frozen',False) else ROOT
+FF=EXE/('ffmpeg.exe' if os.name=='nt' else 'ffmpeg')
+if not FF.exists():
+ import shutil
+ FF=shutil.which('ffmpeg')
+TOKEN=secrets.token_urlsafe(32); LOCK=threading.RLock(); SESSION=None; BASE=Path(tempfile.mkdtemp(prefix='triggs-media-')); PORT=8765
+
+def stop():
+ global SESSION
+ with LOCK:
+  if SESSION:
+   p,d=SESSION; SESSION=None
+   if p.poll() is None:
+    p.terminate()
+    try:p.wait(timeout=3)
+    except subprocess.TimeoutExpired:p.kill();p.wait()
+   import shutil
+   shutil.rmtree(d,ignore_errors=True)
+atexit.register(stop)
+
+def urlcheck(u):
+ p=urllib.parse.urlsplit(u)
+ if p.scheme not in ('http','https') or not p.hostname or p.username or p.password:raise ValueError('Invalid stream URL')
+ return u
+class Handler(BaseHTTPRequestHandler):
+ def log_message(self,*a):pass
+ def allowed(self):return self.headers.get('Host')==f'127.0.0.1:{PORT}'
+ def senddata(self,data,typ='application/json',code=200):
+  self.send_response(code);self.send_header('Content-Type',typ);self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(data)
+ def j(self,obj,code=200):self.senddata(json.dumps(obj).encode(),code=code)
  def do_GET(self):
-  p=urllib.parse.urlsplit(self.path).path
-  if p=='/': self.send((ROOT/'index.html').read_bytes(),'text/html; charset=utf-8'); return
-  if p=='/health': self.obj({'ready':bool(shutil.which('ffmpeg')),'token':TOKEN}); return
-  parts=p.split('/')
-  if len(parts)==4 and parts[1]=='media' and parts[2] in jobs and (parts[3]=='index.m3u8' or (parts[3].startswith('seg') and parts[3].endswith('.ts') and parts[3][3:-3].isdigit())):
-   j=jobs[parts[2]]; j['last']=time.monotonic(); f=WORK/parts[2]/parts[3]
-   if f.is_file(): self.send(f.read_bytes(),'application/vnd.apple.mpegurl' if f.suffix=='.m3u8' else 'video/mp2t'); return
-  self.obj({'error':'Not ready or not found'},404)
+  if not self.allowed():return self.j({},403)
+  path=urllib.parse.urlsplit(self.path).path
+  if path=='/':return self.senddata((ROOT/'ui/index.html').read_bytes().replace(b'__LOCAL_GATEWAY_TOKEN__',TOKEN.encode()),'text/html; charset=utf-8')
+  if path=='/ffmpeg-worker.js':return self.senddata((ROOT/'ui/ffmpeg-worker.js').read_bytes(),'application/javascript')
+  if path=='/gateway/status':
+   with LOCK:
+    if not SESSION:return self.j({'state':'idle','ffmpeg':bool(FF)})
+    p,d=SESSION; ready=(d/'index.m3u8').exists();return self.j({'state':'ready' if ready else 'failed' if p.poll() is not None else 'starting','ended':p.poll() is not None,'ffmpeg':bool(FF)})
+  if path.startswith('/media/'):
+   with LOCK:
+    if not SESSION:return self.j({},404)
+    _,d=SESSION; parts=path.split('/')
+    if len(parts)!=4 or parts[2]!=d.name or not __import__('re').fullmatch(r'index\.m3u8|seg\d+\.ts',parts[3]):return self.j({},404)
+    try:data=(d/parts[3]).read_bytes()
+    except OSError:return self.j({},404)
+   return self.senddata(data,'application/vnd.apple.mpegurl' if path.endswith('.m3u8') else 'video/mp2t')
+  return self.j({},404)
  def do_POST(self):
-  if self.headers.get('Host')!=f'127.0.0.1:{PORT}' or self.headers.get('Origin') not in (None,f'http://127.0.0.1:{PORT}') or self.headers.get('X-Triggs-Token')!=TOKEN: self.obj({'error':'Unauthorized'},403); return
+  if not self.allowed() or self.headers.get('Origin')!=f'http://127.0.0.1:{PORT}' or self.headers.get('X-Gateway-Key')!=TOKEN:return self.j({},403)
   try:
-   n=int(self.headers.get('Content-Length','0')); assert 0<n<16000; d=json.loads(self.rfile.read(n)); url=d.get('url',''); p=urllib.parse.urlsplit(url)
-   if self.path=='/stop': stop(d.get('id','')); self.obj({'ok':True}); return
-   if self.path=='/status':
-    j=jobs.get(d.get('id')); self.obj({'ready':bool(j and (WORK/d['id']/'index.m3u8').exists()),'ended':not j or j['proc'].poll() is not None}); return
-   if p.scheme not in ('http','https') or not p.hostname: raise ValueError()
-   if self.path=='/catalog':
-    with urllib.request.urlopen(url,timeout=60) as r: data=r.read(200*1024*1024+1)
-    if len(data)>200*1024*1024: raise ValueError()
-    self.send(data,'text/plain; charset=utf-8'); return
-   if self.path!='/start': raise ValueError()
-   with lock:
-    if len(jobs)>=4: self.obj({'error':'Four sessions already active'},429); return
-    sid=secrets.token_hex(16); folder=WORK/sid; folder.mkdir(); live=bool(d.get('live'))
-    cmd=['ffmpeg','-nostdin','-hide_banner','-loglevel','error','-protocol_whitelist','http,https,tcp,tls,crypto','-rw_timeout','20000000','-i',url,'-map','0:v:0','-map','0:a:0?','-vf','scale=w=min(1280\\,iw):h=-2','-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-crf','23','-c:a','aac','-ac','2','-force_key_frames','expr:gte(t,n_forced*4)','-f','hls','-hls_time','4','-hls_list_size','6' if live else '0','-hls_flags','delete_segments+temp_file' if live else 'temp_file','-hls_segment_filename',str(folder/'seg%08d.ts'),str(folder/'index.m3u8')]
-    if live: cmd.insert(cmd.index('-i'),'-re')
-    proc=subprocess.Popen(cmd,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); jobs[sid]={'proc':proc,'last':time.monotonic()}
-   self.obj({'id':sid,'url':f'/media/{sid}/index.m3u8'})
-  except Exception: self.obj({'error':'Gateway request failed. Check provider, FFmpeg and connection.'},502)
-def stop(sid):
- with lock: j=jobs.pop(sid,None)
- if j:
-  j['proc'].terminate() if j['proc'].poll() is None else None
-  try: j['proc'].wait(timeout=3)
-  except subprocess.TimeoutExpired: j['proc'].kill(); j['proc'].wait()
-  shutil.rmtree(WORK/sid,ignore_errors=True)
-def cleanup():
- while True:
-  time.sleep(15)
-  for sid,j in list(jobs.items()):
-   if time.monotonic()-j['last']>180: stop(sid)
+   n=int(self.headers.get('Content-Length','0'))
+   if n>65536:raise ValueError()
+   body=json.loads(self.rfile.read(n) or b'{}'); path=self.path
+   if path=='/gateway/stop':stop();return self.j({'ok':True})
+   if path=='/gateway/catalog':
+    u=urlcheck(body['url']); req=urllib.request.Request(u,headers={'User-Agent':'TRIGGS-TV/1.0'})
+    with urllib.request.urlopen(req,timeout=60) as r:data=r.read(128*1024*1024+1)
+    if len(data)>128*1024*1024:return self.j({'error':'Catalog too large'},413)
+    return self.senddata(data,'text/plain; charset=utf-8')
+   if path=='/gateway/start':
+    u=urlcheck(body['url'])
+    if not FF:return self.j({'error':'FFmpeg missing'},503)
+    with LOCK:
+     stop();d=BASE/secrets.token_hex(16);d.mkdir();live=bool(body.get('live'))
+     args=[str(FF),'-nostdin','-hide_banner','-loglevel','error','-rw_timeout','15000000','-user_agent','TRIGGS-TV/1.0','-protocol_whitelist','http,https,tcp,tls,crypto','-i',u,'-map','0:v:0','-map','0:a:0?','-vf','scale=trunc(min(1280\\,iw)/2)*2:-2','-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-force_key_frames','expr:gte(t,n_forced*2)','-c:a','aac','-b:a','128k','-f','hls','-hls_time','2','-hls_list_size','8' if live else '0','-hls_flags','delete_segments+temp_file' if live else 'temp_file','-hls_segment_filename',str(d/'seg%06d.ts'),str(d/'index.m3u8')]
+     # Pace input to avoid converting an entire movie ahead of playback.
+     if not live:args[args.index('-i'):args.index('-i')]=['-re']
+     p=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0));globals()['SESSION']=(p,d)
+    return self.j({'playlist':'/media/'+d.name+'/index.m3u8'})
+   if path=='/gateway/shutdown':
+    self.j({'ok':True});threading.Thread(target=self.server.shutdown,daemon=True).start();return
+   return self.j({},404)
+  except urllib.error.HTTPError as e:return self.j({'error':'Provider HTTP '+str(e.code)},502)
+  except Exception:return self.j({'error':'Local gateway request failed'},400)
 if __name__=='__main__':
- if not shutil.which('ffmpeg'): raise SystemExit('FFmpeg not found on PATH. Install FFmpeg and reopen terminal.')
- threading.Thread(target=cleanup,daemon=True).start(); print(f'TRIGGS TV: http://127.0.0.1:{PORT}',flush=True)
- try: http.server.ThreadingHTTPServer(('127.0.0.1',PORT),Handler).serve_forever()
- finally:
-  for sid in list(jobs): stop(sid)
-  shutil.rmtree(WORK,ignore_errors=True)
+ try:
+  server=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
+ except OSError:
+  print('Port 8765 is busy. Close the previous gateway.');input('Press Enter to exit.');sys.exit(1)
+ print('TRIGGS TV Media Gateway running. Keep this window open. Ctrl+C stops it.');webbrowser.open(f'http://127.0.0.1:{PORT}/')
+ try:server.serve_forever()
+ except KeyboardInterrupt:pass
+ finally:stop();server.server_close();import shutil;shutil.rmtree(BASE,ignore_errors=True)
