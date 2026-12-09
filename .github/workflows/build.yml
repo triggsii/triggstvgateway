@@ -1,0 +1,33 @@
+name: Build TRIGGS TV Media Gateway
+
+on: [workflow_dispatch, push]
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - run: pip install pyinstaller==6.11.1
+
+      - name: Bundle gateway
+        run: pyinstaller --noconfirm --onedir --name TRIGGS-TV-Gateway --add-data 'ui;ui' gateway.py
+
+      - name: Bundle FFmpeg
+        shell: pwsh
+        run: |
+          choco install ffmpeg --version=7.1.1 -y --no-progress
+          $ff = Get-ChildItem "$env:ChocolateyInstall\lib\ffmpeg" -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if (!$ff) { throw 'FFmpeg executable not found' }
+          Copy-Item $ff.FullName dist/TRIGGS-TV-Gateway/ffmpeg.exe
+          Copy-Item README.md dist/TRIGGS-TV-Gateway/README.md
+          Get-ChildItem "$env:ChocolateyInstall\lib\ffmpeg" -Recurse -Include LICENSE*,COPYING* | Copy-Item -Destination dist/TRIGGS-TV-Gateway/ -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TRIGGS-TV-Gateway-Windows-x64
+          path: dist/TRIGGS-TV-Gateway/
