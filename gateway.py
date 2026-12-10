@@ -8,6 +8,21 @@ if not FF.exists():
  FF=shutil.which('ffmpeg')
 TOKEN=secrets.token_urlsafe(32); LOCK=threading.RLock(); SESSION=None; BASE=Path(tempfile.mkdtemp(prefix='triggs-media-')); PORT=8765
 
+# Probe actual encoder initialization, not just compiled-in encoder names.
+ENCODER=None
+PROBED=False
+def hardware_encoder():
+ global ENCODER, PROBED
+ if PROBED:return ENCODER
+ PROBED=True
+ if not FF:return None
+ for name in ('h264_nvenc','h264_qsv','h264_amf','h264_videotoolbox'):
+  try:
+   result=subprocess.run([str(FF),'-nostdin','-hide_banner','-loglevel','error','-f','lavfi','-i','color=size=320x240:rate=25','-frames:v','3','-pix_fmt','yuv420p','-c:v',name,'-f','null','-'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+   if result.returncode==0:ENCODER=name;break
+  except (OSError,subprocess.TimeoutExpired):pass
+ return ENCODER
+
 def stop():
  global SESSION
  with LOCK:
@@ -46,7 +61,7 @@ class Handler(BaseHTTPRequestHandler):
   if path=='/gateway/status':
    with LOCK:
     if not SESSION:return self.j({'state':'idle','ffmpeg':bool(FF)})
-    p,d=SESSION; ready=(d/'index.m3u8').exists();return self.j({'state':'failed' if p.poll() not in (None,0) else 'ready' if ready else 'failed' if p.poll() is not None else 'starting','ended':p.poll() is not None,'mode':(d/'mode').read_text() if (d/'mode').exists() else 'transcode','ffmpeg':bool(FF),'detail':diagnostic(d) if p.poll() is not None else ''})
+    p,d=SESSION; ready=(d/'index.m3u8').exists();return self.j({'state':'failed' if p.poll() not in (None,0) else 'ready' if ready else 'failed' if p.poll() is not None else 'starting','ended':p.poll() is not None,'encoder':(d/'encoder').read_text() if (d/'encoder').exists() else 'unknown','mode':(d/'mode').read_text() if (d/'mode').exists() else 'transcode','ffmpeg':bool(FF),'detail':diagnostic(d) if p.poll() is not None else ''})
   if path.startswith('/media/'):
    with LOCK:
     if not SESSION:return self.j({},404)
@@ -82,6 +97,14 @@ class Handler(BaseHTTPRequestHandler):
      if mode=='remux':
       start=args.index('-vf'); end=args.index('-c:a')
       args[start:end]=['-c:v','copy','-bsf:v','h264_mp4toannexb']
+     encoder='copy' if mode=='remux' else 'libx264'
+     if not live and mode=='transcode' and body.get('hardware') is True:
+      candidate=hardware_encoder()
+      if candidate:
+       encoder=candidate
+       args[args.index('libx264')]=encoder
+       idx=args.index('-preset');del args[idx:idx+2]
+     (d/'encoder').write_text(encoder)
      (d/'mode').write_text(mode)
      with (d/'ffmpeg.log').open('wb') as log:
       p=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=log,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))

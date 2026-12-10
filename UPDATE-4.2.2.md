@@ -1,0 +1,3 @@
+# v4.2.2 — Hardware Acceleration & Performance
+Replace gateway.py and ui/index.html. Existing Windows workflow unchanged.
+Video encoder defaults to software. Hardware if available probes NVENC, QSV, AMF and VideoToolbox with synthetic frames, caches the result, and uses the first working encoder for on-demand conversion. If startup fails, the UI retries software once. Live TV and remux paths remain unchanged. Status displays the selected encoder. Hardware acceleration is encoding only; decoding and scaling remain software. No runtime fallback after playback begins. Hardware availability depends on FFmpeg build and drivers. Private loopback gateway only; do not expose publicly.
