@@ -46,7 +46,7 @@ class Handler(BaseHTTPRequestHandler):
   if path=='/gateway/status':
    with LOCK:
     if not SESSION:return self.j({'state':'idle','ffmpeg':bool(FF)})
-    p,d=SESSION; ready=(d/'index.m3u8').exists();return self.j({'state':'failed' if p.poll() not in (None,0) else 'ready' if ready else 'failed' if p.poll() is not None else 'starting','ended':p.poll() is not None,'ffmpeg':bool(FF),'detail':diagnostic(d) if p.poll() is not None else ''})
+    p,d=SESSION; ready=(d/'index.m3u8').exists();return self.j({'state':'failed' if p.poll() not in (None,0) else 'ready' if ready else 'failed' if p.poll() is not None else 'starting','ended':p.poll() is not None,'mode':(d/'mode').read_text() if (d/'mode').exists() else 'transcode','ffmpeg':bool(FF),'detail':diagnostic(d) if p.poll() is not None else ''})
   if path.startswith('/media/'):
    with LOCK:
     if not SESSION:return self.j({},404)
@@ -77,6 +77,12 @@ class Handler(BaseHTTPRequestHandler):
      args=[str(FF),'-nostdin','-hide_banner','-loglevel','error','-rw_timeout','30000000','-user_agent','TRIGGS-TV/1.0','-protocol_whitelist','http,https,tcp,tls,crypto','-i',u,'-map','0:V:0','-map','0:a:0?','-vf',f'scale=trunc(min({width}\\,iw)/2)*2:-2','-c:v','libx264','-preset','veryfast' if live else 'ultrafast','-pix_fmt','yuv420p','-force_key_frames','expr:gte(t,n_forced*2)','-c:a','aac','-b:a','128k','-f','hls','-hls_time','2','-hls_list_size','8' if live else '0','-hls_flags','delete_segments+temp_file' if live else 'temp_file','-hls_segment_filename',str(d/'seg%06d.ts'),str(d/'index.m3u8')]
      # Pace input to avoid converting an entire movie ahead of playback.
      if not live:args[args.index('-i'):args.index('-i')]=['-re','-probesize','20000000','-analyzeduration','15000000','-reconnect','1','-reconnect_on_network_error','1','-reconnect_delay_max','5']
+     # Explicit opt-in: copy H.264 video without scaling; audio remains AAC.
+     mode='remux' if not live and body.get('mode')=='remux' else 'transcode'
+     if mode=='remux':
+      start=args.index('-vf'); end=args.index('-c:a')
+      args[start:end]=['-c:v','copy','-bsf:v','h264_mp4toannexb']
+     (d/'mode').write_text(mode)
      with (d/'ffmpeg.log').open('wb') as log:
       p=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=log,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
      globals()['SESSION']=(p,d)
