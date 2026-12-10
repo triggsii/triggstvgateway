@@ -1,0 +1,32 @@
+services:
+  gateway:
+    build: .
+    environment:
+      TRIGGS_HOSTED: '1'
+      TRIGGS_HEADLESS: '1'
+      TRIGGS_ORIGIN: https://${TRIGGS_DOMAIN:?set domain}
+      TRIGGS_PROVIDER_HOSTS: ${TRIGGS_PROVIDER_HOSTS:?set provider hosts}
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 128
+    read_only: true
+    tmpfs:
+      - /tmp:size=2g,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+  proxy:
+    image: caddy:2.10
+    environment:
+      TRIGGS_DOMAIN: ${TRIGGS_DOMAIN}
+      TRIGGS_USER: ${TRIGGS_USER:?set username}
+      TRIGGS_PASSWORD_HASH: ${TRIGGS_PASSWORD_HASH:?set password hash}
+    ports: ['80:80','443:443']
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+volumes:
+  caddy_data:
+  caddy_config:

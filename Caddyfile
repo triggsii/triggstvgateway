@@ -1,0 +1,12 @@
+{$TRIGGS_DOMAIN} {
+  basic_auth {
+    {$TRIGGS_USER} {$TRIGGS_PASSWORD_HASH}
+  }
+  header {
+    Referrer-Policy no-referrer
+    X-Content-Type-Options nosniff
+    X-Frame-Options DENY
+    Cache-Control no-store
+  }
+  reverse_proxy gateway:8765
+}

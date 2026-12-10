@@ -1,4 +1,4 @@
-import re, os, sys, json, secrets, tempfile, subprocess, threading, time, webbrowser, atexit, urllib.request, urllib.parse, urllib.error
+import hmac, signal, re, os, sys, json, secrets, tempfile, subprocess, threading, time, webbrowser, atexit, urllib.request, urllib.parse, urllib.error
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 ROOT=Path(getattr(sys,'_MEIPASS',Path(__file__).parent)); EXE=Path(sys.executable).parent if getattr(sys,'frozen',False) else ROOT
@@ -7,6 +7,12 @@ if not FF.exists():
  import shutil
  FF=shutil.which('ffmpeg')
 TOKEN=secrets.token_urlsafe(32); LOCK=threading.RLock(); SESSION=None; BASE=Path(tempfile.mkdtemp(prefix='triggs-media-')); PORT=8765
+HOSTED=os.environ.get('TRIGGS_HOSTED')=='1'
+ORIGIN=os.environ.get('TRIGGS_ORIGIN','http://127.0.0.1:8765')
+HOST=urllib.parse.urlsplit(ORIGIN).netloc
+PROVIDERS={x.strip().lower() for x in os.environ.get('TRIGGS_PROVIDER_HOSTS','').split(',') if x.strip()}
+if HOSTED and (not ORIGIN.startswith('https://') or not HOST or not PROVIDERS):raise SystemExit('Hosted mode requires HTTPS origin and provider host allowlist')
+
 
 # Probe actual encoder initialization, not just compiled-in encoder names.
 ENCODER=None
@@ -46,10 +52,11 @@ def diagnostic(d):
 def urlcheck(u):
  p=urllib.parse.urlsplit(u)
  if p.scheme not in ('http','https') or not p.hostname or p.username or p.password:raise ValueError('Invalid stream URL')
+ if HOSTED and p.hostname.lower() not in PROVIDERS:raise ValueError("Provider host not approved")
  return u
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*a):pass
- def allowed(self):return self.headers.get('Host')==f'127.0.0.1:{PORT}'
+ def allowed(self):return self.headers.get('Host')==HOST
  def senddata(self,data,typ='application/json',code=200):
   self.send_response(code);self.send_header('Content-Type',typ);self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.end_headers();self.wfile.write(data)
  def j(self,obj,code=200):self.senddata(json.dumps(obj).encode(),code=code)
@@ -72,10 +79,10 @@ class Handler(BaseHTTPRequestHandler):
    return self.senddata(data,'application/vnd.apple.mpegurl' if path.endswith('.m3u8') else 'video/mp2t')
   return self.j({},404)
  def do_POST(self):
-  if not self.allowed() or self.headers.get('Origin')!=f'http://127.0.0.1:{PORT}' or self.headers.get('X-Gateway-Key')!=TOKEN:return self.j({},403)
+  if not self.allowed() or self.headers.get('Origin')!=ORIGIN or not hmac.compare_digest(self.headers.get('X-Gateway-Key',''),TOKEN):return self.j({},403)
   try:
    n=int(self.headers.get('Content-Length','0'))
-   if n>65536:raise ValueError()
+   if n<0 or n>65536:raise ValueError()
    body=json.loads(self.rfile.read(n) or b'{}'); path=self.path
    if path=='/gateway/stop':stop();return self.j({'ok':True})
    if path=='/gateway/catalog':
@@ -111,16 +118,18 @@ class Handler(BaseHTTPRequestHandler):
      globals()['SESSION']=(p,d)
     return self.j({'playlist':'/media/'+d.name+'/index.m3u8'})
    if path=='/gateway/shutdown':
+    if HOSTED:return self.j({'error':'Disabled in hosted mode'},403)
     self.j({'ok':True});threading.Thread(target=self.server.shutdown,daemon=True).start();return
    return self.j({},404)
   except urllib.error.HTTPError as e:return self.j({'error':'Provider HTTP '+str(e.code)},502)
   except Exception:return self.j({'error':'Local gateway request failed'},400)
 if __name__=='__main__':
  try:
-  server=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
+  server=ThreadingHTTPServer(('0.0.0.0' if HOSTED else '127.0.0.1',PORT),Handler)
  except OSError:
   print('Port 8765 is busy. Close the previous gateway.');input('Press Enter to exit.');sys.exit(1)
  print('TRIGGS TV Media Gateway running. Keep this window open. Ctrl+C stops it.');None if os.environ.get('TRIGGS_HEADLESS')=='1' else webbrowser.open(f'http://127.0.0.1:{PORT}/')
+ if HOSTED:signal.signal(signal.SIGTERM,lambda *_:threading.Thread(target=server.shutdown,daemon=True).start())
  try:server.serve_forever()
  except KeyboardInterrupt:pass
  finally:stop();server.server_close();import shutil;shutil.rmtree(BASE,ignore_errors=True)
